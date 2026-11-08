@@ -39,6 +39,11 @@ function looksLikeMath(q) {
   return /\d/.test(q) || /^(pi|e|tau|sqrt|sin|cos|tan|log|ln)\b/i.test(q)
 }
 
+// "5km in miles": qalc reads bare "in" as inches, so make it "to".
+function calcInput(q) {
+  return String(q).replace(/\s+in\s+/gi, " to ")
+}
+
 // qalc -t output -> display text, or "" when it is not a real answer.
 function cleanCalc(query, out) {
   var s = String(out || "").trim().split("\n").pop().trim()

@@ -41,7 +41,6 @@ Item {
 
   // ---- open / close -------------------------------------------------------
   function open(payloadJson) {
-    console.log("spotlight open")
     root.opened = true
     input.text = ""
     root.setQuery("")
@@ -121,7 +120,7 @@ Item {
       var q = root.query.trim()
       if (Model.looksLikeMath(q)) {
         calc.pendingQuery = q
-        calc.command = ["qalc", "-t", q]
+        calc.command = ["qalc", "-t", Model.calcInput(q)]
         calc.running = false
         calc.running = true
       }
