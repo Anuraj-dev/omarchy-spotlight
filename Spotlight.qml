@@ -24,7 +24,25 @@ Item {
   // async result slots
   property string calcText: ""
   property var fileRows: []
+  property var answer: null        // {key, title, subtitle, copy, source} for weather / define / ip
   property real spin: 0
+
+  // Tab scoping: null, {type:"dir", name, path} or {type:"app", name, entry}.
+  property var scope: null
+  property var homeDirs: []
+  readonly property string home: Quickshell.env("HOME")
+
+  // Ctrl+Y preview of the selected File/Folder row.
+  property bool previewOn: false
+  property var preview: null       // Model.parsePreview() result for previewPath
+  property string previewPath: ""
+
+  readonly property var selectedRow: rows[selectedIndex] || null
+  readonly property string selectedPath: selectedRow && selectedRow.action.type === "open" ? selectedRow.action.path : ""
+  readonly property bool selectedIsFolder: !!selectedRow && selectedRow.label === "Folder"
+  readonly property bool previewShown: previewOn && selectedPath !== ""
+  readonly property var shownPreview: previewPath === selectedPath ? preview : null
+  readonly property int previewHeight: Style.space(240)
 
   readonly property color background: Commons.Color.menu.background
   readonly property color foreground: Commons.Color.menu.text
@@ -71,7 +89,10 @@ Item {
       case "open": return "Open File"
       case "copy": return "Copy Result"
       case "summon": case "menu": return "Open"
-      case "egg": return "Run"
+      case "egg": case "exec": return "Run"
+      case "appaction": return "Run Action"
+      case "settext": return "Complete"
+      case "none": return ""
     }
     return "Open"
   }
@@ -79,9 +100,36 @@ Item {
   // ---- open / close -------------------------------------------------------
   function open(payloadJson) {
     root.opened = true
+    root.scope = null
+    root.previewOn = false
     input.text = ""
     root.setQuery("")
+    root.loadHomeDirs()
     Qt.callLater(function() { input.forceActiveFocus() })
+  }
+
+  // One-shot command runner: each job owns its Process, so a slow or killed
+  // run can never deliver output under a newer query. Callers check staleness.
+  Component {
+    id: jobComponent
+    Process {
+      id: job
+      property var done: null
+      running: true
+      stdout: StdioCollector {
+        onStreamFinished: {
+          if (job.done) job.done(text)
+          job.destroy()
+        }
+      }
+    }
+  }
+  function runJob(cmd, done) { jobComponent.createObject(root, { command: cmd, done: done }) }
+
+  function loadHomeDirs() {
+    root.runJob(["find", root.home, "-mindepth", "1", "-maxdepth", "1", "-type", "d", "-not", "-name", ".*", "-printf", "%f\n"], function(text) {
+      root.homeDirs = text.split("\n").filter(function(l) { return l.length > 0 })
+    })
   }
   function close() { root.opened = false }
   function dismiss() {
@@ -100,8 +148,53 @@ Item {
     root.selectedIndex = 0
     root.calcText = ""
     root.fileRows = []
+    root.answer = null
     debounce.restart()
+    answerDebounce.restart()
     root.rebuild()
+  }
+
+  // ---- scopes ---------------------------------------------------------------
+  function setScope(s) {
+    root.scope = s
+    input.text = ""
+    root.setQuery("")   // text may already be empty; still rebuild for the new scope
+  }
+
+  // Tab: scope into a selected folder, a typed home folder, or an app's actions.
+  function tabScope() {
+    var q = root.query.trim()
+    var r = root.selectedRow
+    if (root.selectedIsFolder) {
+      var p = root.selectedPath.replace(/\/$/, "")
+      root.setScope({ type: "dir", name: p.split("/").pop(), path: p })
+      return
+    }
+    if (root.scope) return
+    var dir = Model.matchScope(q, root.homeDirs)
+    var exact = dir && dir.toLowerCase() === q.replace(/^~\//, "").replace(/\/$/, "").toLowerCase()
+    var acts = r && r.action.type === "app" ? (r.action.entry.actions || []) : []
+    if (dir && (exact || acts.length === 0)) root.setScope({ type: "dir", name: dir, path: root.home + "/" + dir })
+    else if (acts.length > 0) root.setScope({ type: "app", name: r.title, entry: r.action.entry })
+  }
+
+  function scopeKey() { return root.scope ? root.scope.type + ":" + (root.scope.path || root.scope.name) : "" }
+
+  function fileRowsFrom(text) {
+    return text.split("\n").filter(function(l) { return l.length > 0 }).map(function(p) {
+      var dir = p.charAt(p.length - 1) === "/"   // fd marks directories with a trailing slash
+      var name = p.replace(/\/$/, "").split("/").pop() || p
+      return { glyph: dir ? "󰉋" : "󰈔", title: name, subtitle: Model.tildify(p.replace(/\/$/, ""), root.home), label: dir ? "Folder" : "File", action: { type: "open", path: p.replace(/\/$/, "") } }
+    })
+  }
+
+  function runFiles(search, dir) {
+    var key = root.scopeKey() + "|" + root.query.trim()
+    root.runJob(Model.fdCommand(search, dir), function(text) {
+      if (key !== root.scopeKey() + "|" + root.query.trim()) return
+      root.fileRows = root.fileRowsFrom(text)
+      root.rebuild()
+    })
   }
 
   function appEntries() {
@@ -118,12 +211,29 @@ Item {
   function rebuild() {
     var q = root.query.trim()
     var out = []
+    if (root.scope) { root.setRows(root.scopedRows(q)); return }
     if (q.length === 0) { root.rows = []; return }
 
     var egg = Model.easterEgg(q)
     if (egg) out.push({ glyph: "󰮯", title: egg.title, subtitle: egg.subtitle, label: "Easter Egg", action: { type: "egg", egg: egg.egg, q: q } })
 
     if (root.calcText) out.push({ kind: "calc", glyph: "󰃬", title: root.calcText, subtitle: q, label: "Calculator", action: { type: "copy", text: root.calcText } })
+
+    var ans = root.answer
+    if (ans && ans.key !== "ip")
+      out.push({ glyph: ans.key === "weather" ? "󰖐" : "󰗚", title: ans.title, subtitle: ans.subtitle, label: ans.source, action: { type: "copy", text: ans.copy } })
+
+    var acts = Model.matchActions(q)
+    for (var a = 0; a < acts.length; a++) {
+      var ar = acts[a]
+      if (ar.answer === "ip" && ans && ans.key === "ip") {
+        ar.title = ans.title
+        ar.subtitle = ans.subtitle
+        ar.action = { type: "copy", text: ans.copy }
+      } else if (ar.answer === "ip" && Model.answerRequest(q)) ar.subtitle = "looking up…"
+      out.push(ar)
+    }
+    if (q.charAt(0) === ">") { root.setRows(out); return }
 
     var pre = Model.parsePrefix(q)
     if (pre) {
@@ -146,9 +256,27 @@ Item {
     out.push({ logo: "google", title: "Search Google for \"" + (pre ? pre.text : q) + "\"", subtitle: "", label: "Web Search", action: { type: "url", url: Model.searchUrl("g", pre ? pre.text : q) } })
     out.push({ logo: "youtube", title: "Search YouTube for \"" + (pre ? pre.text : q) + "\"", subtitle: "", label: "Web Search", action: { type: "url", url: Model.searchUrl("yt", pre ? pre.text : q) } })
 
+    root.setRows(out)
+  }
+
+  function setRows(out) {
     hoverGate.reset()   // rows that slide under a resting pointer must not take the selection
     root.rows = out
     if (root.selectedIndex >= out.length) root.selectedIndex = Math.max(0, out.length - 1)
+  }
+
+  // Rows inside a Tab scope: a folder's files, or an app's desktop actions.
+  function scopedRows(q) {
+    var s = root.scope
+    if (s.type === "dir") return root.fileRows
+    var out = [{ icon: s.entry.icon, title: "Open " + s.name, subtitle: "", label: "Application", action: { type: "app", entry: s.entry } }]
+    var acts = s.entry.actions || []
+    var low = q.toLowerCase()
+    for (var i = 0; i < acts.length; i++) {
+      if (low && String(acts[i].name).toLowerCase().indexOf(low) < 0) continue
+      out.push({ icon: acts[i].icon || s.entry.icon, title: acts[i].name, subtitle: "", label: "App Action", action: { type: "appaction", act: acts[i] } })
+    }
+    return out
   }
 
   Timer {
@@ -156,6 +284,10 @@ Item {
     interval: 140
     onTriggered: {
       var q = root.query.trim()
+      if (root.scope) {
+        if (root.scope.type === "dir") root.runFiles(Model.parseFileSearch(q), root.scope.path)
+        return
+      }
       if (Model.looksLikeMath(q)) {
         calc.pendingQuery = q
         calc.command = ["qalc", "-t", Model.calcInput(q)]
@@ -163,14 +295,44 @@ Item {
         calc.running = true
       }
       var fq = Model.parseFileQuery(q)
-      if (fq) {
-        files.pendingQuery = q
-        files.command = ["fd", "-i", "--max-results", "8", "--max-depth", "6", "--exclude", "node_modules", "--exclude", ".cache", "--exclude", ".git", fq, Quickshell.env("HOME")]
-        files.running = false
-        files.running = true
-      }
+      if (fq) root.runFiles(Model.parseFileSearch(fq), root.home)
     }
   }
+
+  // Network answers (weather, define, ip) wait a little longer than local ones.
+  Timer {
+    id: answerDebounce
+    interval: 350
+    onTriggered: {
+      var q = root.query.trim()
+      var req = root.scope ? null : Model.answerRequest(q)
+      if (!req) return
+      root.runJob(req.cmd, function(text) {
+        if (root.scope || q !== root.query.trim()) return
+        var a = Model.parseAnswer(req.key, text)
+        if (!a) return
+        a.key = req.key
+        a.source = req.source
+        root.answer = a
+        root.rebuild()
+      })
+    }
+  }
+
+  // ---- preview ----------------------------------------------------------------
+  function updatePreview() {
+    var p = root.selectedPath
+    if (!root.previewOn || !p) return
+    if (p === root.previewPath && root.preview) return
+    root.previewPath = p
+    root.preview = null
+    root.runJob(["sh", "-c", Model.PREVIEW_SCRIPT, "_", p], function(text) {
+      if (p !== root.previewPath) return
+      root.preview = Model.parsePreview(text)
+    })
+  }
+  onSelectedPathChanged: Qt.callLater(root.updatePreview)
+  onPreviewOnChanged: Qt.callLater(root.updatePreview)
 
   Process {
     id: calc
@@ -179,24 +341,6 @@ Item {
       onStreamFinished: {
         if (calc.pendingQuery !== root.query.trim()) return
         root.calcText = Model.cleanCalc(calc.pendingQuery, text)
-        root.rebuild()
-      }
-    }
-  }
-
-  Process {
-    id: files
-    property string pendingQuery: ""
-    stdout: StdioCollector {
-      onStreamFinished: {
-        if (files.pendingQuery !== root.query.trim()) return
-        var lines = text.split("\n").filter(function(l) { return l.length > 0 })
-        var home = Quickshell.env("HOME")
-        root.fileRows = lines.map(function(p) {
-          var dir = p.charAt(p.length - 1) === "/"   // fd marks directories with a trailing slash
-          var name = p.replace(/\/$/, "").split("/").pop() || p
-          return { glyph: dir ? "󰉋" : "󰈔", title: name, subtitle: p.replace(home, "~"), label: dir ? "Folder" : "File", action: { type: "open", path: p } }
-        })
         root.rebuild()
       }
     }
@@ -234,7 +378,32 @@ Item {
       case "egg":
         root.runEgg(a)
         break
+      case "exec":
+        root.dismiss()
+        Quickshell.execDetached(a.cmd)
+        break
+      case "appaction":
+        root.dismiss()
+        a.act.execute()
+        break
+      case "settext":
+        input.text = a.text
+        break
     }
+  }
+
+  // Ctrl+Enter: show the selected file/folder in Files.
+  function reveal() {
+    if (!root.selectedPath) return
+    var p = root.selectedPath
+    root.dismiss()
+    Quickshell.execDetached(["uwsm-app", "--", "nautilus", "--new-window", "--select", p])
+  }
+
+  function copyPath() {
+    if (!root.selectedPath) return
+    Quickshell.execDetached(["wl-copy", "--", root.selectedPath])
+    root.dismiss()
   }
 
   function runEgg(a) {
@@ -333,6 +502,137 @@ Item {
         color: Qt.rgba(0, 0, 0, 0.55)
       }
 
+      // -- Ctrl+Y preview of the selected file/folder, under the card.
+      RectangularShadow {
+        anchors.fill: previewCard
+        visible: previewCard.visible
+        offset.y: Style.space(16)
+        blur: Style.space(48)
+        spread: -Style.space(2)
+        radius: previewCard.radius
+        color: Qt.rgba(0, 0, 0, 0.55)
+      }
+
+      BorderSurface {
+        id: previewCard
+        readonly property var pv: root.shownPreview
+        readonly property string name: root.selectedPath.split("/").pop()
+        visible: root.previewShown && root.opened
+        y: card.height + Style.space(8)
+        width: root.barWidth
+        height: root.previewHeight + previewCard.borderTop + previewCard.borderBottom
+        radius: root.cornerRadius
+        color: root.background
+        borderSpec: root.borderSpec
+        clip: true
+
+        MouseArea { anchors.fill: parent; onClicked: {} }
+
+        Item {
+          anchors.fill: parent
+          anchors.topMargin: previewCard.contentTopInset
+          anchors.rightMargin: previewCard.contentRightInset
+          anchors.bottomMargin: previewCard.contentBottomInset
+          anchors.leftMargin: previewCard.contentLeftInset
+
+          Item {
+            id: previewHead
+            width: parent.width
+            height: root.rowHeight
+
+            Text {
+              anchors.left: parent.left
+              anchors.leftMargin: root.edgePad
+              anchors.right: previewMeta.left
+              anchors.rightMargin: root.textGap
+              anchors.verticalCenter: parent.verticalCenter
+              text: (root.selectedIsFolder ? "󰉋  " : "󰈔  ") + previewCard.name
+              textFormat: Text.PlainText
+              elide: Text.ElideMiddle
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.subtitle
+            }
+            Text {
+              id: previewMeta
+              anchors.right: parent.right
+              anchors.rightMargin: root.edgePad
+              anchors.verticalCenter: parent.verticalCenter
+              text: previewCard.pv ? (previewCard.pv.kind === "folder" ? "" : Model.formatSize(previewCard.pv.size) + "  ·  ") + Model.formatDate(previewCard.pv.mtime) : ""
+              color: root.foreground
+              opacity: 0.4
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+            }
+          }
+
+          Rectangle { id: previewRule; anchors.top: previewHead.bottom; width: parent.width; height: 1; color: root.hairline }
+
+          Item {
+            anchors.top: previewRule.bottom
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.margins: Style.space(10)
+
+            Image {
+              anchors.fill: parent
+              visible: !!previewCard.pv && previewCard.pv.kind === "image"
+              source: visible ? Model.fileUrl(root.selectedPath) : ""
+              sourceSize: Qt.size(width * 2, height * 2)
+              fillMode: Image.PreserveAspectFit
+              asynchronous: true
+              smooth: true
+              mipmap: true
+            }
+
+            Text {
+              anchors.fill: parent
+              anchors.leftMargin: root.edgePad - Style.space(10)
+              visible: !!previewCard.pv && (previewCard.pv.kind === "text" || previewCard.pv.kind === "folder")
+              text: previewCard.pv ? (previewCard.pv.text || "(empty)") : ""
+              textFormat: Text.PlainText
+              wrapMode: Text.NoWrap
+              clip: true
+              color: root.foreground
+              opacity: 0.8
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+
+            Column {
+              anchors.centerIn: parent
+              visible: !!previewCard.pv && previewCard.pv.kind === "info"
+              spacing: Style.space(6)
+              Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: "󰈔"
+                color: root.foreground
+                opacity: 0.5
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.displayLarge
+              }
+              Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: previewCard.pv ? previewCard.pv.mime : ""
+                color: root.foreground
+                opacity: 0.5
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+              Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: previewCard.pv ? Model.formatSize(previewCard.pv.size) + "  ·  modified " + Model.formatDate(previewCard.pv.mtime) : ""
+                color: root.foreground
+                opacity: 0.4
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+              }
+            }
+          }
+        }
+      }
+
       BorderSurface {
         id: card
         width: root.barWidth
@@ -353,9 +653,21 @@ Item {
           Keys.onPressed: function(event) {
             var ctrl = event.modifiers & Qt.ControlModifier
             if (event.key === Qt.Key_Escape) {
-              if (input.text) input.text = ""
+              if (root.previewShown) root.previewOn = false
+              else if (input.text) input.text = ""
+              else if (root.scope) root.setScope(null)
               else root.dismiss()
               event.accepted = true
+            } else if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
+              root.tabScope(); event.accepted = true
+            } else if (event.key === Qt.Key_Backspace && !input.text && root.scope) {
+              root.setScope(null); event.accepted = true
+            } else if (ctrl && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
+              root.reveal(); event.accepted = true
+            } else if (ctrl && event.key === Qt.Key_C && root.selectedPath) {
+              root.copyPath(); event.accepted = true
+            } else if (ctrl && event.key === Qt.Key_Y) {
+              root.previewOn = !root.previewOn; event.accepted = true
             } else if (event.key === Qt.Key_Down || (ctrl && event.key === Qt.Key_N) || (ctrl && event.key === Qt.Key_J)) {
               root.move(1); event.accepted = true
             } else if (event.key === Qt.Key_Up || (ctrl && event.key === Qt.Key_P) || (ctrl && event.key === Qt.Key_K)) {
@@ -393,10 +705,34 @@ Item {
               font.pixelSize: Style.font.iconLarge
             }
 
-            FilterInput {
-              id: input
+            // Tab scope chip, e.g. [Downloads]; Backspace on empty input removes it.
+            Rectangle {
+              id: chip
+              visible: !!root.scope
               anchors.left: lens.right
               anchors.leftMargin: root.textGap
+              anchors.verticalCenter: parent.verticalCenter
+              width: visible ? chipText.implicitWidth + Style.space(16) : 0
+              height: Style.space(24)
+              radius: root.cornerRadius > 0 ? Style.space(5) : 0
+              color: root.tint(root.foreground, 0.07)
+              border.width: 1
+              border.color: root.tint(root.foreground, 0.14)
+              Text {
+                id: chipText
+                anchors.centerIn: parent
+                text: root.scope ? (root.scope.type === "dir" ? "󰉋 " : "") + root.scope.name : ""
+                color: root.foreground
+                opacity: 0.85
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+            }
+
+            FilterInput {
+              id: input
+              anchors.left: root.scope ? chip.right : lens.right
+              anchors.leftMargin: root.scope ? Style.space(8) : root.textGap
               anchors.right: parent.right
               anchors.rightMargin: root.edgePad
               anchors.verticalCenter: parent.verticalCenter
@@ -409,7 +745,9 @@ Item {
               Text {
                 visible: !input.text
                 anchors.verticalCenter: parent.verticalCenter
-                text: "Spotlight Search"
+                text: !root.scope ? "Spotlight Search"
+                  : root.scope.type === "dir" ? "Search in " + root.scope.name + "  (kind:image, kind:pdf…)"
+                  : "Search " + root.scope.name + " actions"
                 color: root.foreground
                 opacity: 0.4
                 font: input.font
@@ -652,11 +990,17 @@ Item {
             height: root.footerHeight
             visible: root.rows.length > 0
 
+            // Selected file/folder: its path; otherwise the result count.
             Text {
               anchors.left: parent.left
               anchors.leftMargin: root.edgePad
+              anchors.right: hints.left
+              anchors.rightMargin: root.textGap
               anchors.verticalCenter: parent.verticalCenter
-              text: root.rows.length === 1 ? "1 result" : root.rows.length + " results"
+              text: root.selectedPath ? Model.tildify(root.selectedPath, root.home)
+                : root.rows.length === 1 ? "1 result" : root.rows.length + " results"
+              textFormat: Text.PlainText
+              elide: Text.ElideMiddle
               color: root.foreground
               opacity: 0.4
               font.family: root.fontFamily
@@ -664,12 +1008,16 @@ Item {
             }
 
             Row {
+              id: hints
               anchors.right: parent.right
               anchors.rightMargin: root.edgePad - Style.space(4)
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(14)
-              Hint { label: "Navigate"; keys: "↑ ↓" }
-              Hint { label: root.primaryAction; keys: "󰌑" }
+              Hint { visible: !root.selectedPath; label: "Navigate"; keys: "↑ ↓" }
+              Hint { visible: root.primaryAction !== ""; label: root.selectedPath ? "Open" : root.primaryAction; keys: "󰌑" }
+              Hint { visible: !!root.selectedPath; label: "Reveal"; keys: "⌃󰌑" }
+              Hint { visible: !!root.selectedPath; label: "Copy Path"; keys: "⌃C" }
+              Hint { visible: !!root.selectedPath; label: root.previewOn ? "Hide Preview" : "Preview"; keys: "⌃Y" }
             }
           }
         }
