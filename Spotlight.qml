@@ -409,7 +409,7 @@ Item {
               Text {
                 visible: !input.text
                 anchors.verticalCenter: parent.verticalCenter
-                text: "Search apps, math, files, the web…"
+                text: "Spotlight Search"
                 color: root.foreground
                 opacity: 0.4
                 font: input.font
