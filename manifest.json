@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "raja.spotlight",
+  "name": "Spotlight",
+  "version": "0.1.0",
+  "author": "Raja",
+  "license": "MIT",
+  "description": "Spotlight-style single search bar: apps, calculator, units, currency, files, web search, and a few easter eggs.",
+  "kinds": ["overlay"],
+  "keepLoaded": true,
+  "entryPoints": { "overlay": "Spotlight.qml" }
+}
