@@ -740,7 +740,33 @@ Item {
               color: root.foreground
               font.family: root.fontFamily
               font.pixelSize: Style.font.heading
-              onTextChanged: root.setQuery(text)
+              onTextChanged: {
+                root.setQuery(text)
+                // Typing keeps the caret solid, then the blink resumes.
+                caretBlink.restart()
+                caretOn = true
+              }
+
+              // The shared FilterInput hides its own caret (empty cursorDelegate).
+              // This caret is drawn at Qt's cursor rectangle and blinks on a timer.
+              property bool caretOn: true
+              Timer {
+                id: caretBlink
+                interval: 530
+                repeat: true
+                running: input.activeFocus
+                onTriggered: input.caretOn = !input.caretOn
+              }
+              Rectangle {
+                x: input.cursorRectangle.x
+                y: input.cursorRectangle.y
+                width: Style.space(2)
+                height: input.cursorRectangle.height
+                radius: width / 2
+                color: root.foreground
+                visible: input.activeFocus
+                opacity: input.caretOn ? 1 : 0
+              }
 
               Text {
                 visible: !input.text
