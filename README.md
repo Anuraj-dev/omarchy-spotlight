@@ -110,3 +110,7 @@ node test.js
 ```
 
 The script prints `ok` when every assertion passes. `Spotlight.qml` is the plugin entry point that `manifest.json` declares as the overlay.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
